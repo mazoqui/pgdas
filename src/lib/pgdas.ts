@@ -1,13 +1,15 @@
 /**
- * Reads the Simples Nacional rates off a PGDAS-D "Extrato do Simples Nacional".
+ * Reads a PGDAS-D "Extrato do Simples Nacional": the figures the law computes the
+ * rate from (RBT12, the revenue of the 12 months before the period, month by month;
+ * the payroll; the Anexo) and what the DAS actually charged on each activity.
  *
  * Ported from hcare `backend/src/nfse/pgdas.js` (same rules, same refusals), but
  * it returns every intermediate figure so the page can explain the result.
  *
- * Nothing is computed from the Anexos: the statement already says what the DAS
- * charged on what revenue, and the rates are those two divided. Only an activity
- * whose ISS is in the DAS can answer. A withheld one shows ISS 0,00, so dividing
- * the whole statement understates both rates.
+ * The rates here are the DAS over the revenue: what the Receita Federal charged.
+ * `rates.ts` puts the law's own computation (LC 123, art. 18, §1º-A) next to it.
+ * Only an activity whose ISS is in the DAS can answer. A withheld one shows ISS
+ * 0,00, so dividing the whole statement understates both rates.
  *
  * A statement this does not fully understand is refused rather than guessed at:
  * these figures go on fiscal documents.
@@ -53,6 +55,13 @@ export interface Activity {
   issRate: number;
 }
 
+export interface MonthValue {
+  /** "MM/AAAA". */
+  month: string;
+  /** Cents. */
+  value: number;
+}
+
 export interface PgdasResult {
   /** "MM/AAAA" as printed. */
   period: string;
@@ -66,6 +75,13 @@ export interface PgdasResult {
   rbt12: number | null;
   /** Cents: the proportional RBT12 of a company in its first year; null when empty. */
   rbt12p: number | null;
+  /**
+   * Item 2.2: the revenue of each earlier month the statement lists (mercado interno
+   * plus externo), oldest first. Usually the 12 before the period and some more.
+   */
+  previousRevenue: MonthValue[];
+  /** Cents: the 12 months before the period added up; null when any is missing. */
+  rbt12FromMonths: number | null;
   /** Cents; null when the statement does not print it. */
   payroll12: number | null;
   /** As printed, e.g. "0,10"; null when absent. */
@@ -134,6 +150,36 @@ const readActivities = (text: string): Activity[] =>
 const nextMonth = (month: number, year: number) =>
   month === 12 ? `01/${year + 1}` : `${String(month + 1).padStart(2, "0")}/${year}`;
 
+/** "MM/AAAA" → the month after it. */
+export const monthAfter = (period: string) => nextMonth(Number(period.slice(0, 2)), Number(period.slice(3)));
+
+/** The `count` months before "MM/AAAA", oldest first. */
+export const monthsBefore = (period: string, count: number): string[] => {
+  const index = Number(period.slice(3)) * 12 + Number(period.slice(0, 2)) - 1;
+  return Array.from({ length: count }, (_, offset) => {
+    const at = index - count + offset;
+    return `${String((at % 12) + 1).padStart(2, "0")}/${Math.floor(at / 12)}`;
+  });
+};
+
+/** "MM/AAAA value" pairs of one section, added into `into` by month. */
+const addMonths = (section: string | undefined, into: Map<string, number>) => {
+  for (const [, month, value] of section?.matchAll(new RegExp(`(\\d{2}/\\d{4}) (${MONEY})`, "g")) ?? []) {
+    into.set(month, (into.get(month) ?? 0) + cents(value));
+  }
+};
+
+/** Item 2.2: the earlier months' revenue, mercado interno plus externo. */
+const readPreviousRevenue = (text: string): MonthValue[] => {
+  const months = new Map<string, number>();
+  addMonths(text.match(/2\.2\.1\) Mercado Interno(.*?)2\.2\.2\)/)?.[1], months);
+  addMonths(text.match(/2\.2\.2\) Mercado Externo(.*?)2\.3\)/)?.[1], months);
+  const order = (month: string) => Number(month.slice(3)) * 12 + Number(month.slice(0, 2));
+  return [...months]
+    .map(([month, value]) => ({ month, value }))
+    .sort((a, b) => order(a.month) - order(b.month));
+};
+
 /**
  * What one statement says: its period, and the rates of the month after it. A note
  * uses "a alíquota efetiva ... no mês anterior ao da prestação" (LC 123, art. 21,
@@ -183,6 +229,13 @@ export const parsePgdas = (text: string): PgdasResult => {
   const name = text.match(/Nome Empresarial: (.+?) Data de Abertura/);
   const month = Number(period[1]);
   const year = Number(period[2]);
+  const previousRevenue = readPreviousRevenue(text);
+  const twelve = monthsBefore(`${period[1]}/${period[2]}`, 12).map(
+    (wanted) => previousRevenue.find((item) => item.month === wanted)?.value,
+  );
+  const rbt12FromMonths = twelve.every((value) => value !== undefined)
+    ? twelve.reduce<number>((sum, value) => sum + value!, 0)
+    : null;
 
   return {
     period: `${period[1]}/${period[2]}`,
@@ -192,6 +245,8 @@ export const parsePgdas = (text: string): PgdasResult => {
     declaredRevenue,
     rbt12: rbt12 ? cents(rbt12[1]) : null,
     rbt12p: rbt12p ? cents(rbt12p[1]) : null,
+    previousRevenue,
+    rbt12FromMonths,
     payroll12: payroll ? cents(payroll[1]) : null,
     fatorR: fator?.[1] ?? null,
     anexo: fator?.[2] ?? null,

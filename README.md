@@ -59,8 +59,11 @@ A página reconhece a Declaração e avisa quando ela é enviada no lugar do Ext
 
 ## Como o cálculo é feito
 
-**Nada é estimado.** O extrato já informa quanto o DAS cobrou sobre cada receita, e as alíquotas são essas duas
-informações divididas. O código está em [`src/lib/pgdas.ts`](src/lib/pgdas.ts).
+A alíquota segue a regra da LC 123/2006 (art. 18, §§1º e 1º-A): ela depende **só da receita bruta dos 12 meses
+anteriores ao período de apuração** (RBT12), que define a faixa do Anexo. O DAS pago e as alíquotas dos meses anteriores
+**não entram na conta**. A página faz a conta pela lei e a confere com o DAS que a Receita Federal calculou no próprio
+extrato. O código está em [`src/lib/pgdas.ts`](src/lib/pgdas.ts) (leitura do extrato),
+[`src/lib/anexos.ts`](src/lib/anexos.ts) (tabelas) e [`src/lib/rates.ts`](src/lib/rates.ts) (qual valor é usado).
 
 ### 1. Leitura e conferência do extrato
 
@@ -71,8 +74,9 @@ A página extrai o texto do PDF e localiza:
 | `Período de Apuração (PA)` | o mês a que o extrato se refere |
 | `CNPJ Básico`, `Nome Empresarial` | identificação exibida no resultado |
 | `Receita Bruta do PA (RPA)` | receita total do mês |
-| `RBT12`, `RBT12p` (item 2.1) | receita dos 12 meses anteriores, para a conferência |
-| `Total de Folhas de Salários Anteriores` (item 2.3.1) | folha dos 12 meses (FS12), para a conferência |
+| `RBT12`, `RBT12p` (item 2.1) | receita dos 12 meses anteriores, base da alíquota |
+| `2.2) Receitas Brutas Anteriores` | receita de cada mês anterior, para conferir a RBT12 e prever a do mês seguinte |
+| `Total de Folhas de Salários Anteriores` (item 2.3.1) | folha dos 12 meses (FS12), para o fator r |
 | `Fator r = … - Anexo …` (item 2.4) | o anexo que o próprio PGDAS-D aplicou |
 | `2.5) Valores Fixos` | se o ISS é pago em valor fixo |
 | `Impedido de recolher ICMS/ISS no DAS` | se o sublimite foi ultrapassado |
@@ -104,19 +108,44 @@ A receita retida é conferida mesmo assim: ela precisa ter sido tributada pela m
 
 ### 3. A conta
 
-Na atividade sem retenção:
+**Pela lei** (Anexos III e V, as atividades do fator r), com a RBT12 do extrato:
+
+```
+RBT12                       = soma da receita dos 12 meses anteriores ao período (conferida com o item 2.2)
+Alíquota efetiva do Simples = (RBT12 × Alíquota nominal − Parcela a deduzir) ÷ RBT12
+Parcela do ISS              = Alíquota efetiva × % do ISS na repartição da faixa
+```
+
+**Pelo DAS**, na atividade sem retenção:
 
 ```
 Alíquota efetiva do Simples = Total do DAS da atividade ÷ Receita da atividade
 Parcela do ISS              = ISS no DAS da atividade   ÷ Receita da atividade
 ```
 
-Os resultados são arredondados para duas casas decimais. Exemplo (Anexo V, 1ª faixa):
+As duas contas dão o mesmo número, porque o DAS é a alíquota efetiva aplicada à receita do mês (art. 18, §3º). A
+diferença, quando há, está na 4ª casa decimal e vem do arredondamento de cada tributo do DAS para centavos. Por isso:
+
+- quando as duas conferem, a página usa **o valor da lei**, que não tem esse arredondamento;
+- quando não dá para fazer a conta pela lei (outros Anexos, extrato sem RBT12) ou ela não confere com o DAS (benefício
+  municipal, exportação etc.), a página usa **o DAS**, que é o que a Receita Federal efetivamente cobrou, e avisa.
+
+Os resultados são arredondados para duas casas decimais. Exemplo (Anexo V, 3ª faixa, RBT12 de R$ 375.960,10):
 
 ```
-Simples: R$ 2.108,00 ÷ R$ 13.600,00 = 15,50 %
-ISS:     R$   295,12 ÷ R$ 13.600,00 =  2,17 %
+Lei:  19,50 % − R$ 9.900,00 ÷ R$ 375.960,10 = 16,8667 %   ISS: 16,8667 % × 19,00 % = 3,2047 %
+DAS:  R$ 6.469,32 ÷ R$ 38.355,49            = 16,8667 %   ISS: R$ 1.229,17 ÷ R$ 38.355,49 = 3,2047 %
 ```
+
+### Por que a alíquota muda de um mês para o outro
+
+Da 2ª faixa em diante, a parcela a deduzir faz a alíquota efetiva acompanhar a RBT12: ela sobe quando a receita dos
+últimos 12 meses cresce e cai quando a receita diminui. Na 1ª faixa ela é fixa. Ela não sobe por causa do DAS pago: o DAS
+não faz parte da receita bruta.
+
+Com o item 2.2 do extrato, a página já calcula a RBT12 do período seguinte (sai o mês mais antigo, entra a receita do
+período do extrato) e mostra a alíquota que ele terá. Essa previsão supõe o mesmo Anexo, porque o fator r do mês seguinte
+usa uma folha que o extrato ainda não tem.
 
 ### 4. O mês em que as alíquotas valem
 
@@ -132,10 +161,9 @@ municipal. A página então mostra a alíquota do Simples **sem** o ISS, e nenhu
 
 ## Conferência pelas tabelas da LC 123/2006
 
-Para dar mais segurança, a página refaz a conta pelas tabelas da lei usando os números do próprio extrato, e diz se
-o resultado confere. O código está em [`src/lib/anexos.ts`](src/lib/anexos.ts). **Vale sempre o extrato**, que é o que a
-Receita Federal efetivamente cobrou. A conferência só serve para mostrar de onde vêm os números e para detectar
-situações incomuns.
+A página faz a conta pelas tabelas da lei com os números do próprio extrato e a compara com o DAS. O código está em
+[`src/lib/anexos.ts`](src/lib/anexos.ts). Quando a tabela não confere com o DAS, **vale o DAS**, que é o que a Receita
+Federal efetivamente cobrou.
 
 ### Fator r: Anexo III ou Anexo V
 
@@ -212,8 +240,8 @@ CBS e o IBS passam a integrar o DAS, e a parcela do ISS diminui ano a ano até d
 
 > [!CAUTION]
 > Os valores de 2027 em diante **não foram conferidos diretamente no texto consolidado da LC 123/2006** e são os pontos
-> com maior chance de erro deste projeto. Mesmo assim, **o resultado principal não depende deles**: ele vem sempre do
-> extrato. Só a conferência usa essas tabelas.
+> com maior chance de erro deste projeto. Um erro nessas tabelas não passa para o resultado: se a conta pela tabela não
+> conferir com o DAS do extrato, a página usa o DAS e avisa.
 
 ## Quando a página se recusa a dar um resultado
 
@@ -261,9 +289,10 @@ As exceções são o ISS em **valor fixo** (art. 18, §18), a **isenção ou red
 - Textos das leis no [Planalto](https://www.planalto.gov.br/ccivil_03/leis/lcp/lcp123.htm) (versões compiladas)
 
 Na redação deste README, as tabelas dos Anexos III e V e os dispositivos citados foram conferidos com o texto da
-LC 155/2016 publicado no Planalto. O cálculo também foi testado contra extratos reais do PGDAS-D, e o resultado bateu com
-as tabelas nos dois casos verificados: Anexo V, 1ª faixa (15,50 % / 2,17 %), e Anexo V, 3ª faixa, com receita retida
-(16,87 % / 3,20 %).
+LC 155/2016 publicado no Planalto. O cálculo também foi testado contra 11 extratos reais do PGDAS-D (dois CNPJs,
+01/2026 a 10/2026, Anexo V, 1ª e 3ª faixas, com e sem receita retida). Em todos: a soma dos 12 meses do item 2.2 é igual à
+RBT12, a conta pela lei confere com o DAS até a 4ª casa decimal, e a previsão do período seguinte bateu exatamente com o
+extrato que saiu depois.
 
 ## Pontos que precisam de validação contábil
 
@@ -281,7 +310,9 @@ bem-vindas.** Os pontos com maior chance de erro ou de interpretação discutív
    tabelas dos Anexos III e V.
 6. **Benefícios municipais** (isenção, redução ou valor fixo de ISS), exportação de serviços e outras particularidades
    que mudam o DAS.
-7. **Leitura do PDF:** o leiaute do extrato pode mudar. A página recusa o que não reconhece, mas pode haver casos não
+7. **Previsão do período seguinte:** supõe o mesmo Anexo e as mesmas tabelas; o fator r do mês seguinte pode mudar o
+   Anexo.
+8. **Leitura do PDF:** o leiaute do extrato pode mudar. A página recusa o que não reconhece, mas pode haver casos não
    previstos.
 
 Encontrou um erro, ou tem uma referência melhor? Abra uma _issue_ ou um _pull request_ com a explicação e, se possível,
@@ -311,7 +342,8 @@ Para rodar um único teste: `npx vitest run -t "withheld revenue"`.
 | Caminho | Conteúdo |
 | --- | --- |
 | [`src/lib/pgdas.ts`](src/lib/pgdas.ts) | leitura e validação do extrato, cálculo das alíquotas |
-| [`src/lib/anexos.ts`](src/lib/anexos.ts) | tabelas dos Anexos III e V e a conferência |
+| [`src/lib/anexos.ts`](src/lib/anexos.ts) | tabelas dos Anexos III e V |
+| [`src/lib/rates.ts`](src/lib/rates.ts) | conta pela lei, conferência com o DAS e previsão do período seguinte |
 | [`src/lib/pdf.ts`](src/lib/pdf.ts) | extração do texto do PDF no navegador |
 | [`src/components/Result.tsx`](src/components/Result.tsx) | resultado e explicação passo a passo |
 | [`src/lib/pgdas.test.ts`](src/lib/pgdas.test.ts) | testes com extratos sintéticos |
